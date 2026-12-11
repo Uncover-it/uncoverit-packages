@@ -1,23 +1,37 @@
 import asyncio
 import hashlib
+import inspect
 import os
 import aiohttp
-import websockets
 import re
 import pefile
 import aiofiles
 import sys
 
-from .classes import Sample
-from .exceptions import InvalidApiKey, InvalidHash, InvalidFile, Timeout, InvalidApiResponse
+from .classes import Report, UploadResult
+from .exceptions import InvalidApiKey, InvalidHash, InvalidFile, Timeout, InvalidApiResponse, AnalysisFailed
 
-from typing import Optional
-from websockets import WebSocketClientProtocol
+from typing import Any, Callable, List, Optional, Tuple
 from pefile import PEFormatError
 
 ws_endpoint = "wss://api.uncoverit.org/websocket"
 key_endpoint = "https://www.uncoverit.org/api"
 api_endpoint = "https://api.uncoverit.org/private"
+
+JOB_STATUSES = (
+    "RESERVED", "QUEUED_STATIC", "HASHING", "RUNNING_STATIC", "DONE_STATIC_ONLY", "QUEUED_DYNAMIC",
+    "RUNNING_DYNAMIC", "DONE_BOTH", "DYNAMIC_ANALYSIS_DOWN", "INVALID_FILE_UPLOADED", "UPLOAD_EXPIRED",
+    "SERVER_SHUTTING_DOWN", "FAILED", "CANCELLED",
+)
+FINISHED = ("DONE_STATIC_ONLY", "DONE_BOTH", "CANCELLED") # the report can be fetched
+DEAD_END = ("FAILED", "INVALID_FILE_UPLOADED", "UPLOAD_EXPIRED") # there will never be a report
+
+# the server pushes every status change except queue positions; asking also keeps
+# proxies from closing a socket that is quiet for the whole sandbox run
+STATUS_POLL_SECONDS = 10
+# a parked job is not in memory, so there is nothing to watch until it is recovered
+PARKED_RETRY_SECONDS = 60
+BACKOFF_SECONDS = (1, 2, 5, 10, 30)
 
 class UncoveritClient:
     """
@@ -29,23 +43,22 @@ class UncoveritClient:
         self.expiration_date: str = ""
 
         self.sha256_regex = re.compile(r"\b[0-9a-fA-F]{64}\b")
-        self.sha512_regex = re.compile(r"\b[0-9a-fA-F]{128}\b")
 
         self._session = session
         self._managed_session = False
-    
+
     @classmethod
     async def create(cls, api_key: str, session: Optional[aiohttp.ClientSession] = None):
         """
         Asynchronously creates and initializes an Uncoverit client instance.
 
-        This factory method is the preferred way to instantiate the class. It 
-        establishes the network session and performs an initial API key validation 
+        This factory method is the preferred way to instantiate the class. It
+        establishes the network session and performs an initial API key validation
         to ensure the client is ready for use.
 
         Args:
             api_key (str): Your Uncoverit API key.
-            session (Optional[aiohttp.ClientSession]): An existing aiohttp session 
+            session (Optional[aiohttp.ClientSession]): An existing aiohttp session
                 to reuse. If None, a new session is created automatically. You MUST
                 supply the auth headers in this case!
 
@@ -53,18 +66,18 @@ class UncoveritClient:
             Uncoverit: An initialized instance of the Uncoverit client.
 
         Raises:
-            InvalidApiKey: If the provided API key is rejected by the server or 
+            InvalidApiKey: If the provided API key is rejected by the server or
                 the balance is zero.
-            InvalidApiResponse: If the server returns an error during the 
+            InvalidApiResponse: If the server returns an error during the
                 initialization handshake.
         """
         instance = cls(api_key, session)
-        auth_header = {"Authorization": api_key}    
-        
+        auth_header = {"Authorization": api_key}
+
         if instance._session is None:
             instance._session = aiohttp.ClientSession(headers=auth_header)
             instance._managed_session = True
-            
+
         try:
             if not await instance.__validate_api_key():
                 if instance._managed_session:
@@ -74,23 +87,23 @@ class UncoveritClient:
             if instance._managed_session:
                 await instance.close()
             raise
-            
+
         return instance
-    
+
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self._managed_session:
             await self.close()
-    
+
     async def __validate_api_key(self) -> bool:
         """INTERNAL DO NOT USE: Validates API key by checking balance"""
         self.requests_left = await self.check_balance(cached=True)
         if self.requests_left <= 0:
             return False
         return True
-    
+
     def __is_valid_pe(self, filepath: str) -> bool:
         """INTERNAL DO NOT USE: Verifies if the file is a valid PE"""
         try:
@@ -98,7 +111,7 @@ class UncoveritClient:
             return True
         except PEFormatError:
             return False
-        
+
     def __is_valid_elf(self, filepath: str) -> bool:
         """INTERNAL DO NOT USE: Verifies if the file is a valid ELF"""
         with open(filepath, "rb") as file:
@@ -112,14 +125,86 @@ class UncoveritClient:
             data = file.read(8)
             if len(data) < 8: return False
             return data == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
-    
-    async def _handle_ws_messages(self, websocket: WebSocketClientProtocol, sha256_hash: str) -> Optional[Sample]:
-        """INTERNAL DO NOT USE: Handles ws messages"""
-        async for msg in websocket:
-            if msg == "UPDATE:STATIC_COMPLETED":
-                return await self.fetch_static_report(sha256_hash)
-        return None
-    
+
+    @staticmethod
+    async def _read_json(response: aiohttp.ClientResponse) -> Any:
+        """INTERNAL DO NOT USE: The JSON body, or None when there is none"""
+        try:
+            return await response.json(content_type=None)
+        except ValueError:
+            return None
+
+    @staticmethod
+    async def _call(callback: Optional[Callable], *args) -> None:
+        """INTERNAL DO NOT USE: Calls a sync or async callback"""
+        if callback is None:
+            return
+        result = callback(*args)
+        if inspect.isawaitable(result):
+            await result
+
+    @staticmethod
+    def _parse_status(message: str) -> Tuple[Optional[str], List[str]]:
+        """INTERNAL DO NOT USE: Splits a STATUS:args message"""
+        status, _, rest = message.partition(":")
+        if status not in JOB_STATUSES:
+            return None, []
+        # QUEUED_*:<position>:<total>; RESERVED:<time> has colons of its own
+        if status.startswith("QUEUED_"):
+            return status, rest.split(":")
+        return status, [rest] if rest else []
+
+    @staticmethod
+    async def _poll_status(ws: aiohttp.ClientWebSocketResponse) -> None:
+        """INTERNAL DO NOT USE: Asks for the status while the socket is open"""
+        try:
+            while not ws.closed:
+                await asyncio.sleep(STATUS_POLL_SECONDS)
+                await ws.send_str("STATUS")
+        except (ConnectionError, RuntimeError):
+            pass # closed under us
+
+    async def _watch(self, sha256: str, on_status: Optional[Callable]) -> Tuple[str, Optional[str]]:
+        """
+        INTERNAL DO NOT USE: Follows the analysis on the WebSocket until it ends or the socket closes.
+
+        Returns ("final", status) when the analysis ended, ("parked", None) when it waits for a sandbox node
+        and is not in memory, ("not_live", None) when the hash is unknown or finished more than 30 seconds
+        ago, or ("dropped", None) when the socket closed without a status.
+        """
+        try:
+            ws = await self._session.ws_connect(ws_endpoint, params={"h": sha256})
+        except aiohttp.WSServerHandshakeError as e:
+            if e.status == 400:
+                return "not_live", None
+            raise InvalidApiResponse(e.status, {"error": e.message})
+
+        poller = asyncio.ensure_future(self._poll_status(ws))
+        try:
+            async with ws:
+                while True:
+                    msg = await ws.receive()
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        message = msg.data
+                    elif msg.type == aiohttp.WSMsgType.CLOSE:
+                        message = msg.extra or "" # the close reason
+                    elif msg.type in (aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        return "dropped", None
+                    else:
+                        continue
+
+                    status, args = self._parse_status(message)
+                    if status is not None:
+                        await self._call(on_status, status, args)
+                    # a final status arrives as the close reason, and also as a text frame first when
+                    # the analysis had already ended on connect: returning on the first one acts on it once
+                    if status in FINISHED or status in DEAD_END:
+                        return "final", status
+                    if msg.type == aiohttp.WSMsgType.CLOSE:
+                        return ("parked", None) if status == "DYNAMIC_ANALYSIS_DOWN" else ("dropped", None)
+        finally:
+            poller.cancel()
+
     async def close(self) -> None:
         """Asynchronously cleans up and disposes the client"""
         if self._session and not self._session.closed:
@@ -142,7 +227,7 @@ class UncoveritClient:
         """
         if not os.path.exists(filepath):
             raise FileNotFoundError("File does not exist!")
-        
+
         sha256 = hashlib.sha256()
         async with aiofiles.open(filepath, mode='rb') as f:
             while True:
@@ -151,7 +236,7 @@ class UncoveritClient:
                     break
                 sha256.update(block)
         return sha256.hexdigest()
-    
+
     async def check_balance(self, cached: bool = False) -> int:
         """
         Checks the balance for the api key that was initalized with the client.
@@ -164,7 +249,7 @@ class UncoveritClient:
         """
         if cached and self.requests_left != -1:
             return self.requests_left
-        
+
         url = f"{key_endpoint}/balance"
         async with self._session.get(url) as response:
             if response.status == 200:
@@ -172,8 +257,8 @@ class UncoveritClient:
                 self.requests_left = data.get("requests_left",0)
                 self.expiration_date = data.get("expiration_date","Unknown")
                 return self.requests_left
-            raise await InvalidApiResponse.from_response(response)                
-    
+            raise await InvalidApiResponse.from_response(response)
+
     def validate_hash(self, hash: str) -> bool:
         """
         Validates the given hash
@@ -182,16 +267,10 @@ class UncoveritClient:
             hash (str): The file hash
 
         Returns:
-            True (bool): If the hash is sha256, blake3 or sha512 else False
+            True (bool): If the hash is sha256 else False
         """
-        if len(hash) == 64:
-            return bool(self.sha256_regex.fullmatch(hash))
-        
-        if len(hash) == 128:
-            return bool(self.sha512_regex.fullmatch(hash))
-        
-        return False
-    
+        return len(hash) == 64 and bool(self.sha256_regex.fullmatch(hash))
+
     def validate_file(self, filepath: str) -> bool:
         """
         Validates the given file if its usable for analysis
@@ -207,89 +286,156 @@ class UncoveritClient:
         """
         if not os.path.exists(filepath):
             raise FileNotFoundError("File does not exist!")
-        
+
         if self.__is_valid_pe(filepath):
             return True
-        
+
         if self.__is_valid_elf(filepath):
             return True
-        
+
         if self.__is_valid_msi(filepath):
             return True
-        
+
         return False
 
-    async def upload_sample(self, filepath: str) -> Optional[Sample]:
+    async def upload_sample(self, filepath: str) -> UploadResult:
         """
-        Uploads the given file for analysis and returns the Sample data.
+        Uploads the given file for analysis. Follow the analysis with wait_for_report.
         This functions also tracks the leftover balance locally.
 
         Args:
             filepath (str): The path to the file to be uploaded
 
         Returns:
-            sample (Sample): If the file was uploaded successfully
+            result (UploadResult): The file's sha256 and its status: QUEUED, ALREADY_ANALYZED
+                (fetch the report) or ALREADY_QUEUED (someone else uploaded it, wait for it)
 
         Raises:
             FileNotFoundError: If the file does not exist
             InvalidFile: If the file is not suitable for upload
-            InvalidApiResponse: Incase of a non 200 HTTP status code
+            InvalidApiResponse: Incase of an error HTTP status code
         """
         if not os.path.exists(filepath):
             raise FileNotFoundError("File does not exist!")
-        
+
         if not self.validate_file(filepath):
-            raise InvalidFile("Only PE's and ELF's are supported currently!")
-        
-        sha256_hash = await self.sha256_checksum(filepath)
-        url = f"{ws_endpoint}?hash={sha256_hash}&apikey={self.api_key}"
-        async with websockets.connect(url) as websocket:
-            message = await websocket.recv()
-            
-            if message != "STATUS:UPLOAD_REQUIRED":
-                return await self.fetch_static_report(sha256_hash)
+            raise InvalidFile("Only PE, ELF and MSI files are supported!")
 
-            async with aiofiles.open(filepath, mode="rb") as f:
-                data = aiohttp.FormData()
-                data.add_field('file', f, filename=os.path.basename(filepath))
-                    
-                async with self._session.post(f"{api_endpoint}/upload", data=data) as response:
-                    self.requests_left -= 1
-                    if response.status != 200:
-                        await websocket.close()
-                        raise await InvalidApiResponse.from_response(response)
-                    
-            try:
-                return await asyncio.wait_for(self._handle_ws_messages(websocket, sha256_hash), timeout=5)
-            except asyncio.TimeoutError:
-                raise Timeout("Upload timed out.")
+        async with aiofiles.open(filepath, mode="rb") as f:
+            data = aiohttp.FormData()
+            data.add_field('file', f, filename=os.path.basename(filepath))
 
+            async with self._session.post(f"{api_endpoint}/upload", data=data) as response:
+                self.requests_left -= 1
+                body = await self._read_json(response)
+                sha256 = body.get("sha256") if isinstance(body, dict) else None
+                if sha256:
+                    if response.status == 200:
+                        return UploadResult(sha256=sha256, status="QUEUED")
+                    if response.status == 202:
+                        return UploadResult(sha256=sha256, status="ALREADY_ANALYZED")
+                    if response.status == 400:
+                        return UploadResult(sha256=sha256, status="ALREADY_QUEUED")
+                raise await InvalidApiResponse.from_response(response)
 
-    async def fetch_static_report(self, hash: str) -> Optional[Sample]:
+    async def fetch_report(self, hash: str) -> Optional[Report]:
         """
-        Fetches the static analysis sample data for the given sha256, sha512 or blake3 hash
+        Fetches the report for the given sha256 hash: the static report and every sandbox run.
+        While the analysis is still running, only its status is returned (report.done is False).
 
         Args:
-            hash (str): The sha256, sha512 or blake3 hash
+            hash (str): The sha256 hash
 
         Returns:
-            sample (Sample): If sample data was retrieved successfully
+            report (Report): The report, or None when the sample is unknown (or its analysis failed)
 
         Raises:
-            InvalidHash: If the hash is not sha256, sha512 or blake3
-            InvalidApiResponse: Incase of a non 200 HTTP status code
+            InvalidHash: If the hash is not sha256
+            InvalidApiResponse: Incase of an error HTTP status code
         """
         if not self.validate_hash(hash):
-            raise InvalidHash("Invalid hash! Supported hashes: SHA256, SHA512, BLAKE3")
-        
-        async with self._session.get(f"{api_endpoint}/sample/{hash}") as response:
+            raise InvalidHash("Invalid hash! Only SHA256 is supported")
+
+        sha256 = hash.lower()
+        async with self._session.get(f"{api_endpoint}/sample/{sha256}") as response:
             self.requests_left -= 1
-            if response.status == 200:
-                data = await response.json()
-                sample = Sample.model_validate(data)
-                sample.json_obj = data
-                return sample
             if response.status == 404:
                 return None
-            raise await InvalidApiResponse.from_response(response)
-        return None
+            if response.status not in (200, 202):
+                raise await InvalidApiResponse.from_response(response)
+
+            data = await response.json()
+            report = Report.model_validate({
+                "sha256": data.get("sha256", sha256),
+                "status": "DONE" if response.status == 200 else data.get("status", ""),
+                "static": data.get("static"),
+                "dynamic": data.get("dynamic") or [],
+            })
+            report.json_obj = data
+            if report.static is not None:
+                report.static.json_obj = data.get("static")
+            return report
+
+    async def wait_for_report(self, hash: str, timeout: float = 1200,
+                              on_status: Optional[Callable[[str, List[str]], Any]] = None) -> Optional[Report]:
+        """
+        Waits for the analysis of the given sha256 hash to end, then fetches its report once.
+        A sandbox run takes up to about 10 minutes, plus its time in the queue.
+
+        Args:
+            hash (str): The sha256 hash, e.g. from upload_sample
+            timeout (float): Seconds to wait before giving up, 20 minutes by default
+            on_status (Callable): Optional, sync or async. Called with every status the analysis
+                reports and its arguments, e.g. ("QUEUED_DYNAMIC", ["2", "5"]) for position 2 of 5
+
+        Returns:
+            report (Report): The finished report, or None when the sample is unknown
+
+        Raises:
+            InvalidHash: If the hash is not sha256
+            AnalysisFailed: If the analysis ended without a report (FAILED, INVALID_FILE_UPLOADED, UPLOAD_EXPIRED)
+            Timeout: If the analysis did not end in time
+            InvalidApiResponse: Incase of an error HTTP status code
+        """
+        if not self.validate_hash(hash):
+            raise InvalidHash("Invalid hash! Only SHA256 is supported")
+
+        sha256 = hash.lower()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        retries = 0
+
+        def remaining() -> float:
+            return deadline - loop.time()
+
+        def backoff() -> float:
+            nonlocal retries
+            delay = BACKOFF_SECONDS[min(retries, len(BACKOFF_SECONDS) - 1)]
+            retries += 1
+            return min(delay, max(0.0, remaining()))
+
+        while remaining() > 0:
+            try:
+                kind, status = await asyncio.wait_for(self._watch(sha256, on_status), timeout=remaining())
+            except asyncio.TimeoutError:
+                break
+
+            if kind == "final" and status in DEAD_END:
+                raise AnalysisFailed(status)
+            if kind == "parked":
+                # no fetch here: a parked job only answers its status
+                await asyncio.sleep(min(PARKED_RETRY_SECONDS, max(0.0, remaining())))
+                continue
+            if kind == "dropped":
+                await asyncio.sleep(backoff())
+                continue
+
+            # finished, or not live: the report says which
+            report = await self.fetch_report(sha256)
+            if report is None or report.done:
+                return report
+
+            # still running, although the socket was refused
+            await asyncio.sleep(backoff())
+
+        raise Timeout("Timed out waiting for the report.")
