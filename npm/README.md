@@ -15,9 +15,11 @@ import {
   waitForReport, waitForStaticReport, waitForDynamicReport,
   UncoveritAnalysisError,
 } from "uncoverit";
+```
 
-// exported types
-import {
+In TypeScript, the exported types:
+```ts
+import type {
   BalanceResponseType, UploadResponseType, JobStatus,
   ReportType, FinishedReportType,
   StaticReportType, FinishedStaticReportType, StaticAnalysisDataType,

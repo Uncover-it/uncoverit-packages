@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 class _Model(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -105,20 +105,27 @@ class _Answer(_Model):
     def done(self) -> bool:
         return self.status == "DONE"
 
-class Report(_Answer):
+class _WithStatic(_Answer):
+    static : Optional[Sample] = None # only None while the analysis is still running
+
+    @model_validator(mode="after")
+    def check_static_when_done(self):
+        if self.done and self.static is None:
+            raise ValueError("a finished answer has no static report")
+        return self
+
+class Report(_WithStatic):
     """
     The report of a sample: its static report and every sandbox run.
     While the analysis is still running only sha256 and status are set.
     """
-    static  : Optional[Sample] = None
     dynamic : List[DynamicReport] = Field(default_factory=list) # empty when a config was found statically or the run was cancelled
 
-class StaticResult(_Answer):
+class StaticResult(_WithStatic):
     """
     The static report of a sample, ready as soon as static analysis is done, while the sandbox run may still be going.
     Until then only sha256 and status are set.
     """
-    static : Optional[Sample] = None
 
 class DynamicResult(_Answer):
     """

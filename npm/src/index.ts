@@ -45,15 +45,18 @@ const JOB_STATUSES = [
 /** Where an analysis is in the pipeline, as the WebSocket reports it. */
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
+const PENDING_STATUSES = [
+  "RESERVED",
+  "QUEUED_STATIC",
+  "HASHING",
+  "RUNNING_STATIC",
+  "QUEUED_DYNAMIC",
+  "RUNNING_DYNAMIC",
+  "DYNAMIC_ANALYSIS_DOWN",
+] as const;
+
 /** The statuses a report can have while the analysis is still running. */
-export type PendingStatus =
-  | "RESERVED"
-  | "QUEUED_STATIC"
-  | "HASHING"
-  | "RUNNING_STATIC"
-  | "QUEUED_DYNAMIC"
-  | "RUNNING_DYNAMIC"
-  | "DYNAMIC_ANALYSIS_DOWN";
+export type PendingStatus = (typeof PENDING_STATUSES)[number];
 
 // the report can be fetched
 const FINISHED: JobStatus[] = ["DONE_STATIC_ONLY", "DONE_BOTH", "CANCELLED"];
@@ -309,6 +312,23 @@ async function readJson(response: Response): Promise<any> {
   }
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// the parts of a 200 answer are checked before they are returned or cached
+function isStaticReport(value: unknown): value is StaticAnalysisDataType {
+  return isObject(value) && typeof value.sha256Hash === "string" && Array.isArray(value.tags);
+}
+
+function isRunList(value: unknown): value is DynamicAnalysisDataType[] {
+  return Array.isArray(value) && value.every(isObject);
+}
+
+function unexpectedAnswer(response: Response, what: string): Error {
+  return new Error(`Uncover it: Unexpected ${what} answer. ${response.status}: ${response.statusText}`);
+}
+
 async function apiError(response: Response, message: string): Promise<Error> {
   let errorMessage = `Uncover it: ${message} ${response.status}: ${response.statusText}`;
   const body = await readJson(response);
@@ -475,26 +495,31 @@ interface Endpoint<T extends FinishedType> {
   /** Appended to `/sample/{sha256}`. */
   path: "" | "/static" | "/dynamic";
   name: string;
-  /** The result of a 200 answer. */
-  finished: (sha256: string, body: any) => T;
+  /** The result of a 200 answer, or null when the answer isn't one. */
+  finished: (sha256: string, body: any) => T | null;
 }
 
 const BOTH: Endpoint<FinishedReportType> = {
   path: "",
   name: "report",
-  finished: (sha256, body) => ({ sha256, status: "DONE", static: body.static, dynamic: body.dynamic ?? [] }),
+  finished: (sha256, body) =>
+    isStaticReport(body?.static) && isRunList(body?.dynamic)
+      ? { sha256, status: "DONE", static: body.static, dynamic: body.dynamic }
+      : null,
 };
 
 const STATIC: Endpoint<FinishedStaticReportType> = {
   path: "/static",
   name: "static report",
-  finished: (sha256, body) => ({ sha256, status: "DONE", static: body.static }),
+  finished: (sha256, body) =>
+    isStaticReport(body?.static) ? { sha256, status: "DONE", static: body.static } : null,
 };
 
 const DYNAMIC: Endpoint<FinishedDynamicReportType> = {
   path: "/dynamic",
   name: "dynamic report",
-  finished: (sha256, body) => ({ sha256, status: "DONE", dynamic: body.dynamic ?? [] }),
+  finished: (sha256, body) =>
+    isRunList(body?.dynamic) ? { sha256, status: "DONE", dynamic: body.dynamic } : null,
 };
 
 // finished reports, keyed by API key, hash and endpoint
@@ -520,6 +545,8 @@ async function fetchReport<T extends FinishedType>(
   hash: string,
   endpoint: Endpoint<T>,
   options: ReportOptions,
+  // aborts both the request and the read of its body
+  signal?: AbortSignal,
 ): Promise<T | PendingReportType | null> {
   requireApiKey(apiKey);
   const sha256 = normalizeSha256(hash);
@@ -535,6 +562,7 @@ async function fetchReport<T extends FinishedType>(
     headers: {
       authorization: apiKey,
     },
+    signal,
   });
 
   if (response.status === 404) {
@@ -543,15 +571,23 @@ async function fetchReport<T extends FinishedType>(
 
   if (response.status === 202) {
     const body = await readJson(response);
-    return { sha256: body?.sha256 ?? sha256, status: body?.status };
+    signal?.throwIfAborted();
+    if (!PENDING_STATUSES.includes(body?.status)) {
+      throw unexpectedAnswer(response, endpoint.name);
+    }
+    return { sha256: body.sha256 ?? sha256, status: body.status };
   }
 
   if (!response.ok) {
     throw await apiError(response, `Failed to fetch ${endpoint.name}.`);
   }
 
-  const body = (await response.json()) as any;
+  const body = await readJson(response);
+  signal?.throwIfAborted();
   const result = endpoint.finished(body?.sha256 ?? sha256, body);
+  if (!result) {
+    throw unexpectedAnswer(response, endpoint.name);
+  }
 
   // only a finished report is final, a pending one changes
   if (options.cache) {
@@ -653,6 +689,8 @@ type WatchOutcome =
   | { kind: "not_live" }
   // an open socket closed without a status
   | { kind: "dropped" }
+  // onStatus threw
+  | { kind: "callback_error"; error: unknown }
   | { kind: "timeout" };
 
 function parseStatus(message: string): { status: JobStatus; args: string[] } | null {
@@ -704,7 +742,13 @@ function watch(
       const parsed = parseStatus(message);
       if (!parsed || settled) return null;
 
-      onStatus?.(parsed.status, parsed.args);
+      try {
+        onStatus?.(parsed.status, parsed.args);
+      } catch (error) {
+        // thrown from a socket listener it would be uncaught: reject the wait with it instead
+        finish({ kind: "callback_error", error });
+        return null;
+      }
       if (stopAt.includes(parsed.status) || DEAD_END.includes(parsed.status)) {
         finish({ kind: "final", status: parsed.status });
       }
@@ -765,6 +809,9 @@ async function waitFor<T extends FinishedType>(
     if (outcome.kind === "timeout") {
       break;
     }
+    if (outcome.kind === "callback_error") {
+      throw outcome.error;
+    }
     if (outcome.kind === "final" && DEAD_END.includes(outcome.status)) {
       throw new UncoveritAnalysisError(outcome.status);
     }
@@ -778,8 +825,22 @@ async function waitFor<T extends FinishedType>(
       continue;
     }
 
-    // done, or not live: the answer says which
-    const result = await fetchReport(apiKey, sha256, endpoint, { cache: options.cache });
+    // done, or not live: the answer says which. The fetch has to end by the same deadline
+    let result: T | PendingReportType | null;
+    try {
+      result = await fetchReport(
+        apiKey,
+        sha256,
+        endpoint,
+        { cache: options.cache },
+        AbortSignal.timeout(Math.max(0, remaining())),
+      );
+    } catch (error) {
+      if ((error as Error)?.name === "TimeoutError") {
+        break;
+      }
+      throw error;
+    }
     if (result === null || result.status === "DONE") {
       return result as T | null;
     }

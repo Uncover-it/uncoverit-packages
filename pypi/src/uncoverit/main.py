@@ -13,6 +13,7 @@ from .exceptions import InvalidApiKey, InvalidHash, InvalidFile, Timeout, Invali
 
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, Type, TypeVar
 from pefile import PEFormatError
+from pydantic import ValidationError
 
 ws_endpoint = "wss://api.uncoverit.org/websocket"
 key_endpoint = "https://www.uncoverit.org/api"
@@ -22,6 +23,10 @@ JOB_STATUSES = (
     "RESERVED", "QUEUED_STATIC", "HASHING", "RUNNING_STATIC", "DONE_STATIC_ONLY", "QUEUED_DYNAMIC",
     "RUNNING_DYNAMIC", "DONE_BOTH", "DYNAMIC_ANALYSIS_DOWN", "INVALID_FILE_UPLOADED", "UPLOAD_EXPIRED",
     "SERVER_SHUTTING_DOWN", "FAILED", "CANCELLED",
+)
+PENDING = ( # what a report answers with while the analysis is still running
+    "RESERVED", "QUEUED_STATIC", "HASHING", "RUNNING_STATIC", "QUEUED_DYNAMIC", "RUNNING_DYNAMIC",
+    "DYNAMIC_ANALYSIS_DOWN",
 )
 FINISHED = ("DONE_STATIC_ONLY", "DONE_BOTH", "CANCELLED") # the report can be fetched
 # static analysis has saved its report, while the sandbox run may still be going
@@ -356,14 +361,25 @@ class UncoveritClient:
             if response.status not in (200, 202):
                 raise await InvalidApiResponse.from_response(response)
 
-            data = await response.json()
-            # a model ignores the part it doesn't have
-            result = model.model_validate({
-                "sha256": data.get("sha256", sha256),
-                "status": "DONE" if response.status == 200 else data.get("status", ""),
-                "static": data.get("static"),
-                "dynamic": data.get("dynamic") or [],
-            })
+            data = await self._read_json(response)
+            if not isinstance(data, dict):
+                raise InvalidApiResponse(response.status, {"raw_body": await response.text()})
+
+            done = response.status == 200
+            status = "DONE" if done else data.get("status")
+            if not done and status not in PENDING:
+                raise InvalidApiResponse(response.status, data)
+
+            try:
+                # a model ignores the part it doesn't have, and rejects a finished answer without it
+                result = model.model_validate({
+                    "sha256": data.get("sha256", sha256),
+                    "status": status,
+                    "static": data.get("static"),
+                    "dynamic": data.get("dynamic") if done else [],
+                })
+            except ValidationError as e:
+                raise InvalidApiResponse(response.status, data) from e
             result.json_obj = data
             if getattr(result, "static", None) is not None:
                 result.static.json_obj = data.get("static")
@@ -460,8 +476,11 @@ class UncoveritClient:
                 await asyncio.sleep(backoff())
                 continue
 
-            # done, or not live: the answer says which
-            result = await fetch(sha256)
+            # done, or not live: the answer says which. The fetch has to end by the same deadline
+            try:
+                result = await asyncio.wait_for(fetch(sha256), timeout=max(0.0, remaining()))
+            except asyncio.TimeoutError:
+                break
             if result is None or result.done:
                 return result
 
