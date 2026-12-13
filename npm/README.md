@@ -9,10 +9,20 @@ npm i uncoverit
 > Please ensure these functions are always ran on the **server-side** to prevent API key abuse.
 
 ```js
-import { fetchBalance, exists, upload, report, waitForReport, UncoveritAnalysisError } from "uncoverit";
+import {
+  fetchBalance, exists, upload,
+  report, staticReport, dynamicReport,
+  waitForReport, waitForStaticReport, waitForDynamicReport,
+  UncoveritAnalysisError,
+} from "uncoverit";
 
 // exported types
-import { BalanceResponseType, UploadResponseType, ReportType, FinishedReportType, StaticAnalysisDataType, DynamicAnalysisDataType, JobStatus } from "uncoverit";
+import {
+  BalanceResponseType, UploadResponseType, JobStatus,
+  ReportType, FinishedReportType,
+  StaticReportType, FinishedStaticReportType, StaticAnalysisDataType,
+  DynamicReportType, FinishedDynamicReportType, DynamicAnalysisDataType,
+} from "uncoverit";
 ```
 
 Every hash is a **SHA-256**. Each analysis is a static analysis and, when no config was found statically, a run in the sandbox (up to about 10 minutes plus its time in the queue).
@@ -50,17 +60,29 @@ const data = await waitForReport(apiKey, sha256, {
 ```
 Follows the analysis on the WebSocket and fetches the report once it is done. It returns `null` for an unknown hash, and throws an `UncoveritAnalysisError` (with its `status`) when the analysis ends without a report: `FAILED`, `INVALID_FILE_UPLOADED` or `UPLOAD_EXPIRED`.
 
+Getting the static report first:
+```js
+const first = await waitForStaticReport(apiKey, sha256); // usually within seconds
+console.log(first?.static.tags, first?.static.configs);
+
+const runs = await waitForDynamicReport(apiKey, sha256); // once the sandbox run is over
+console.log(runs?.dynamic);
+```
+`waitForStaticReport` returns as soon as static analysis is done, without waiting for the sandbox. `waitForDynamicReport` waits for the end, like `waitForReport`, and returns only the sandbox runs. They take the same options and throw the same errors as `waitForReport`. Together they cost two requests, one more than `waitForReport`.
+
 Fetching a report:
 ```js
-await report(apiKey, sha256, { cache: true | false }); // cache defaults to false
+await report(apiKey, sha256, { cache: true | false }); // both parts; cache defaults to false
+await staticReport(apiKey, sha256); // only the static report: { sha256, status: "DONE", static }
+await dynamicReport(apiKey, sha256); // only the sandbox runs: { sha256, status: "DONE", dynamic }
 ```
-Returns `null` when the hash is unknown. While the analysis is still running only its status comes back, e.g. `{ "sha256": "…", "status": "RUNNING_DYNAMIC" }`: ask again later, or use `waitForReport`.
+Each returns `null` when the hash is unknown. Until there is something final to return, only the status comes back, e.g. `{ "sha256": "…", "status": "RUNNING_DYNAMIC" }`: ask again later, or use the matching `waitFor…` function. `staticReport` is final as soon as static analysis is done, even while the sandbox run is still going. `report` and `dynamicReport` are only final once the whole analysis is over.
 
-> Each `report` call is a billed request. Finished reports don't change, so you can opt into an in-process cache to serve repeat calls for the same hash without billing again (only finished reports are cached):
+> Each `report`, `staticReport` and `dynamicReport` call is a billed request. Finished reports don't change, so you can opt into an in-process cache to serve repeat calls for the same hash without billing again (only finished reports are cached):
 > ```js
 > await report(apiKey, sha256, { cache: true });
 > ```
-> Caching is off by default to avoid storing data twice if you maintain your own cache. Clear the in-process cache (e.g. to free memory in a long-running process):
+> Each function has its own cache: a cached `report` doesn't answer `staticReport`. Caching is off by default to avoid storing data twice if you maintain your own cache. Clear the in-process cache (e.g. to free memory in a long-running process):
 > ```js
 > import { clearReportCache } from "uncoverit";
 > clearReportCache();

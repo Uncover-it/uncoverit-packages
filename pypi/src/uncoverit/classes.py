@@ -96,20 +96,36 @@ class DynamicReport(_Model):
     indicators    : Dict[str, List[Indicator]] = Field(default_factory=dict) # keyed by category
     processes     : List[Process] = Field(default_factory=list)
 
-class Report(_Model):
-    """
-    The report of a sample: its static report and every sandbox run.
-    While the analysis is still running only sha256 and status are set.
-    """
+class _Answer(_Model):
     sha256   : str
-    status   : str # "DONE", or the job status while the analysis is running
-    static   : Optional[Sample] = None
-    dynamic  : List[DynamicReport] = Field(default_factory=list) # empty when a config was found statically or the run was cancelled
+    status   : str # "DONE", or the job status while there is nothing final to return yet
     json_obj : Any = None
 
     @property
     def done(self) -> bool:
         return self.status == "DONE"
+
+class Report(_Answer):
+    """
+    The report of a sample: its static report and every sandbox run.
+    While the analysis is still running only sha256 and status are set.
+    """
+    static  : Optional[Sample] = None
+    dynamic : List[DynamicReport] = Field(default_factory=list) # empty when a config was found statically or the run was cancelled
+
+class StaticResult(_Answer):
+    """
+    The static report of a sample, ready as soon as static analysis is done, while the sandbox run may still be going.
+    Until then only sha256 and status are set.
+    """
+    static : Optional[Sample] = None
+
+class DynamicResult(_Answer):
+    """
+    Every sandbox run of a sample, once the whole analysis is over.
+    Until then only sha256 and status are set.
+    """
+    dynamic : List[DynamicReport] = Field(default_factory=list) # empty when a config was found statically or the run was cancelled
 
 class UploadResult(_Model):
     sha256 : str

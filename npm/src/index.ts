@@ -57,6 +57,8 @@ export type PendingStatus =
 
 // the report can be fetched
 const FINISHED: JobStatus[] = ["DONE_STATIC_ONLY", "DONE_BOTH", "CANCELLED"];
+// static analysis has saved its report, while the sandbox run may still be going
+const STATIC_DONE: JobStatus[] = ["QUEUED_DYNAMIC", "RUNNING_DYNAMIC", "DYNAMIC_ANALYSIS_DOWN", ...FINISHED];
 // there will never be a report
 const DEAD_END: JobStatus[] = ["FAILED", "INVALID_FILE_UPLOADED", "UPLOAD_EXPIRED"];
 
@@ -211,6 +213,25 @@ export interface PendingReportType {
 }
 
 export type ReportType = FinishedReportType | PendingReportType;
+
+/** Static analysis is over: its report. The sandbox run may still be going. */
+export interface FinishedStaticReportType {
+  sha256: string;
+  status: "DONE";
+  static: StaticAnalysisDataType;
+}
+
+export type StaticReportType = FinishedStaticReportType | PendingReportType;
+
+/** The analysis is over: every sandbox run. */
+export interface FinishedDynamicReportType {
+  sha256: string;
+  status: "DONE";
+  /** Empty when a config was found statically (no sandbox run) or the sandbox run was cancelled. */
+  dynamic: DynamicAnalysisDataType[];
+}
+
+export type DynamicReportType = FinishedDynamicReportType | PendingReportType;
 
 export interface ReportOptions {
   /**
@@ -374,7 +395,8 @@ export async function exists(
     );
   }
 
-  return (await report(apiKey, hash)) !== null;
+  // the static report is the smallest answer, and is null in the same cases as the full one
+  return (await staticReport(apiKey, hash)) !== null;
 }
 
 /**
@@ -447,10 +469,40 @@ export async function upload(
   throw new Error(errorMessage);
 }
 
-const reportCache = new Map<string, FinishedReportType>();
+type FinishedType = FinishedReportType | FinishedStaticReportType | FinishedDynamicReportType;
+
+interface Endpoint<T extends FinishedType> {
+  /** Appended to `/sample/{sha256}`. */
+  path: "" | "/static" | "/dynamic";
+  name: string;
+  /** The result of a 200 answer. */
+  finished: (sha256: string, body: any) => T;
+}
+
+const BOTH: Endpoint<FinishedReportType> = {
+  path: "",
+  name: "report",
+  finished: (sha256, body) => ({ sha256, status: "DONE", static: body.static, dynamic: body.dynamic ?? [] }),
+};
+
+const STATIC: Endpoint<FinishedStaticReportType> = {
+  path: "/static",
+  name: "static report",
+  finished: (sha256, body) => ({ sha256, status: "DONE", static: body.static }),
+};
+
+const DYNAMIC: Endpoint<FinishedDynamicReportType> = {
+  path: "/dynamic",
+  name: "dynamic report",
+  finished: (sha256, body) => ({ sha256, status: "DONE", dynamic: body.dynamic ?? [] }),
+};
+
+// finished reports, keyed by API key, hash and endpoint
+const reportCache = new Map<string, FinishedType>();
 
 /**
- * Clears the in-process report cache.
+ * Clears the in-process report cache of {@link report}, {@link staticReport}, {@link dynamicReport}
+ * and the `waitFor*` functions.
  *
  * Useful in long-running processes to free memory, since the cache otherwise
  * grows for every unique API key + hash queried.
@@ -459,11 +511,62 @@ export function clearReportCache(): void {
   reportCache.clear();
 }
 
+function cached<T extends FinishedType>(apiKey: string, sha256: string, endpoint: Endpoint<T>): T | undefined {
+  return reportCache.get(`${apiKey}:${sha256}${endpoint.path}`) as T | undefined;
+}
+
+async function fetchReport<T extends FinishedType>(
+  apiKey: string,
+  hash: string,
+  endpoint: Endpoint<T>,
+  options: ReportOptions,
+): Promise<T | PendingReportType | null> {
+  requireApiKey(apiKey);
+  const sha256 = normalizeSha256(hash);
+
+  if (options.cache) {
+    const hit = cached(apiKey, sha256, endpoint);
+    if (hit) {
+      return hit;
+    }
+  }
+
+  const response = await fetch(`${API_URL}/sample/${sha256}${endpoint.path}`, {
+    headers: {
+      authorization: apiKey,
+    },
+  });
+
+  if (response.status === 404) {
+    return null;
+  }
+
+  if (response.status === 202) {
+    const body = await readJson(response);
+    return { sha256: body?.sha256 ?? sha256, status: body?.status };
+  }
+
+  if (!response.ok) {
+    throw await apiError(response, `Failed to fetch ${endpoint.name}.`);
+  }
+
+  const body = (await response.json()) as any;
+  const result = endpoint.finished(body?.sha256 ?? sha256, body);
+
+  // only a finished report is final, a pending one changes
+  if (options.cache) {
+    reportCache.set(`${apiKey}:${sha256}${endpoint.path}`, result);
+  }
+
+  return result;
+}
+
 /**
  * Gets the report of a file from its SHA-256 hash: the static report and every sandbox run.
  *
  * While the analysis is still running, only its status is returned
  * (`status` is not `"DONE"`): ask again later, or use {@link waitForReport}.
+ * To get the static report before the sandbox run ends, use {@link staticReport}.
  *
  * @returns the report, or `null` when the file is unknown (or its analysis failed)
  *
@@ -486,57 +589,59 @@ export async function report(
   hash: string,
   options: ReportOptions = {},
 ): Promise<ReportType | null> {
-  requireApiKey(apiKey);
-  const sha256 = normalizeSha256(hash);
+  return fetchReport(apiKey, hash, BOTH, options);
+}
 
-  const useCache = options.cache ?? false;
-  const cacheKey = `${apiKey}:${sha256}`;
+/**
+ * Gets the static report of a file from its SHA-256 hash.
+ *
+ * It is ready as soon as static analysis is done, usually within seconds of the upload,
+ * while the sandbox run may still be going. Until then only the status is returned
+ * (`status` is not `"DONE"`): ask again later, or use {@link waitForStaticReport}.
+ *
+ * @returns the static report, or `null` when the file is unknown (or its analysis failed)
+ *
+ * @param apiKey - API Key
+ * @param hash - SHA-256 hash.
+ * @param options - Optional settings. Set `{ cache: true }` to cache finished
+ * reports in-process and serve repeat calls without a new (billed) request.
+ *
+ * @example
+ * const data = await staticReport("YOUR_API_KEY", hash);
+ * if (data?.status === "DONE") console.log(data.static.tags, data.static.configs);
+ */
+export async function staticReport(
+  apiKey: string,
+  hash: string,
+  options: ReportOptions = {},
+): Promise<StaticReportType | null> {
+  return fetchReport(apiKey, hash, STATIC, options);
+}
 
-  if (useCache) {
-    const cached = reportCache.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
-  }
-
-  const response = await fetch(`${API_URL}/sample/${sha256}`, {
-    headers: {
-      authorization: apiKey,
-    },
-  });
-
-  if (response.status === 404) {
-    return null;
-  }
-
-  if (response.status === 202) {
-    const body = await readJson(response);
-    return { sha256: body?.sha256 ?? sha256, status: body?.status };
-  }
-
-  if (!response.ok) {
-    throw await apiError(response, "Failed to fetch report.");
-  }
-
-  const body = (await response.json()) as {
-    sha256?: string;
-    static: StaticAnalysisDataType;
-    dynamic?: DynamicAnalysisDataType[];
-  };
-
-  const result: FinishedReportType = {
-    sha256: body.sha256 ?? sha256,
-    status: "DONE",
-    static: body.static,
-    dynamic: body.dynamic ?? [],
-  };
-
-  // only a finished report is final, a pending one changes
-  if (useCache) {
-    reportCache.set(cacheKey, result);
-  }
-
-  return result;
+/**
+ * Gets every sandbox run of a file from its SHA-256 hash.
+ *
+ * Like {@link report}, it only returns the runs once the whole analysis is over. Until then only
+ * the status is returned (`status` is not `"DONE"`): ask again later, or use {@link waitForDynamicReport}.
+ *
+ * @returns the sandbox runs (an empty list when there was none), or `null` when the file is
+ * unknown (or its analysis failed)
+ *
+ * @param apiKey - API Key
+ * @param hash - SHA-256 hash.
+ * @param options - Optional settings. Set `{ cache: true }` to cache finished
+ * reports in-process and serve repeat calls without a new (billed) request.
+ *
+ * @example
+ * const data = await dynamicReport("YOUR_API_KEY", hash);
+ * if (data?.status === "DONE") console.log(data.dynamic.map((run) => run.overallHeat));
+ */
+export async function dynamicReport(
+  apiKey: string,
+  hash: string,
+  options: ReportOptions = {},
+): Promise<DynamicReportType | null> {
+  return fetchReport(apiKey, hash, DYNAMIC, options);
 }
 
 type WatchOutcome =
@@ -563,10 +668,11 @@ function parseStatus(message: string): { status: JobStatus; args: string[] } | n
   return { status, args };
 }
 
-// Follows the analysis on the WebSocket until it ends, the socket closes or the time is up
+// Follows the analysis on the WebSocket until it reaches one of `stopAt` or a dead end, the socket closes or the time is up
 function watch(
   sha256: string,
   timeoutMs: number,
+  stopAt: JobStatus[],
   onStatus?: (status: JobStatus, args: string[]) => void,
 ): Promise<WatchOutcome> {
   return new Promise((resolve) => {
@@ -599,7 +705,7 @@ function watch(
       if (!parsed || settled) return null;
 
       onStatus?.(parsed.status, parsed.args);
-      if (FINISHED.includes(parsed.status) || DEAD_END.includes(parsed.status)) {
+      if (stopAt.includes(parsed.status) || DEAD_END.includes(parsed.status)) {
         finish({ kind: "final", status: parsed.status });
       }
       return parsed.status;
@@ -630,6 +736,61 @@ function watch(
   });
 }
 
+// Waits on the WebSocket until the analysis reaches one of `stopAt`, then fetches the endpoint once
+async function waitFor<T extends FinishedType>(
+  apiKey: string,
+  hash: string,
+  endpoint: Endpoint<T>,
+  stopAt: JobStatus[],
+  options: WaitForReportOptions,
+): Promise<T | null> {
+  requireApiKey(apiKey);
+  const sha256 = normalizeSha256(hash);
+
+  if (options.cache) {
+    const hit = cached(apiKey, sha256, endpoint);
+    if (hit) {
+      return hit;
+    }
+  }
+
+  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_WAIT_MS);
+  const remaining = () => deadline - Date.now();
+  let retries = 0;
+  const backoff = () => BACKOFF_MS[Math.min(retries++, BACKOFF_MS.length - 1)];
+
+  while (remaining() > 0) {
+    const outcome = await watch(sha256, remaining(), stopAt, options.onStatus);
+
+    if (outcome.kind === "timeout") {
+      break;
+    }
+    if (outcome.kind === "final" && DEAD_END.includes(outcome.status)) {
+      throw new UncoveritAnalysisError(outcome.status);
+    }
+    if (outcome.kind === "parked") {
+      // no fetch here: a parked job only answers its status
+      await sleep(Math.min(PARKED_RETRY_MS, remaining()));
+      continue;
+    }
+    if (outcome.kind === "dropped") {
+      await sleep(Math.min(backoff(), remaining()));
+      continue;
+    }
+
+    // done, or not live: the answer says which
+    const result = await fetchReport(apiKey, sha256, endpoint, { cache: options.cache });
+    if (result === null || result.status === "DONE") {
+      return result as T | null;
+    }
+
+    // still running, although the socket was refused
+    await sleep(Math.min(backoff(), remaining()));
+  }
+
+  throw new Error(`Uncover it: Timed out waiting for the ${endpoint.name}`);
+}
+
 /**
  * Waits for the analysis of a file to end, then gets its report.
  *
@@ -656,49 +817,56 @@ export async function waitForReport(
   hash: string,
   options: WaitForReportOptions = {},
 ): Promise<FinishedReportType | null> {
-  requireApiKey(apiKey);
-  const sha256 = normalizeSha256(hash);
+  return waitFor(apiKey, hash, BOTH, FINISHED, options);
+}
 
-  if (options.cache) {
-    const cached = reportCache.get(`${apiKey}:${sha256}`);
-    if (cached) {
-      return cached;
-    }
-  }
+/**
+ * Waits for static analysis to end, then gets the static report.
+ *
+ * Returns as soon as the static report is ready, usually within seconds, without waiting
+ * for the sandbox run. Get the sandbox runs later with {@link waitForDynamicReport}.
+ *
+ * @returns the static report, or `null` when the file is unknown
+ *
+ * @throws {UncoveritAnalysisError} when the analysis ends without a report
+ * (`FAILED`, `INVALID_FILE_UPLOADED` or `UPLOAD_EXPIRED`)
+ *
+ * @param apiKey - API Key
+ * @param hash - SHA-256 hash, e.g. from {@link upload}.
+ * @param options - `timeoutMs` (default 20 minutes), `onStatus` for progress and `cache`.
+ *
+ * @example
+ * const { sha256 } = await upload("YOUR_API_KEY", myFileObject);
+ * const first = await waitForStaticReport("YOUR_API_KEY", sha256);
+ * console.log(first?.static.configs);
+ * const runs = await waitForDynamicReport("YOUR_API_KEY", sha256);
+ */
+export async function waitForStaticReport(
+  apiKey: string,
+  hash: string,
+  options: WaitForReportOptions = {},
+): Promise<FinishedStaticReportType | null> {
+  return waitFor(apiKey, hash, STATIC, STATIC_DONE, options);
+}
 
-  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_WAIT_MS);
-  const remaining = () => deadline - Date.now();
-  let retries = 0;
-  const backoff = () => BACKOFF_MS[Math.min(retries++, BACKOFF_MS.length - 1)];
-
-  while (remaining() > 0) {
-    const outcome = await watch(sha256, remaining(), options.onStatus);
-
-    if (outcome.kind === "timeout") {
-      break;
-    }
-    if (outcome.kind === "final" && DEAD_END.includes(outcome.status)) {
-      throw new UncoveritAnalysisError(outcome.status);
-    }
-    if (outcome.kind === "parked") {
-      // no fetch here: a parked job only answers its status
-      await sleep(Math.min(PARKED_RETRY_MS, remaining()));
-      continue;
-    }
-    if (outcome.kind === "dropped") {
-      await sleep(Math.min(backoff(), remaining()));
-      continue;
-    }
-
-    // finished, or not live: the report says which
-    const result = await report(apiKey, sha256, { cache: options.cache });
-    if (result === null || result.status === "DONE") {
-      return result;
-    }
-
-    // still running, although the socket was refused
-    await sleep(Math.min(backoff(), remaining()));
-  }
-
-  throw new Error("Uncover it: Timed out waiting for the report");
+/**
+ * Waits for the analysis of a file to end, then gets its sandbox runs.
+ *
+ * Like {@link waitForReport}, but without the static report: use it after {@link waitForStaticReport}.
+ *
+ * @returns the sandbox runs (an empty list when there was none), or `null` when the file is unknown
+ *
+ * @throws {UncoveritAnalysisError} when the analysis ends without a report
+ * (`FAILED`, `INVALID_FILE_UPLOADED` or `UPLOAD_EXPIRED`)
+ *
+ * @param apiKey - API Key
+ * @param hash - SHA-256 hash, e.g. from {@link upload}.
+ * @param options - `timeoutMs` (default 20 minutes), `onStatus` for progress and `cache`.
+ */
+export async function waitForDynamicReport(
+  apiKey: string,
+  hash: string,
+  options: WaitForReportOptions = {},
+): Promise<FinishedDynamicReportType | null> {
+  return waitFor(apiKey, hash, DYNAMIC, FINISHED, options);
 }

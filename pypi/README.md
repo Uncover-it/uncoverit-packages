@@ -49,11 +49,27 @@ async with await UncoveritClient.create(api_key) as client:
 ```
 `wait_for_report` returns `None` for an unknown hash, raises `AnalysisFailed` (with its `status`) when the analysis ends without a report (`FAILED`, `INVALID_FILE_UPLOADED`, `UPLOAD_EXPIRED`) and `Timeout` when it does not end in time.
 
+Getting the static report first:
+```py
+from uncoverit import UncoveritClient
+async with await UncoveritClient.create(api_key) as client:
+    upload = await client.upload_sample("malware.exe")
+
+    first = await client.wait_for_static_report(upload.sha256) # usually within seconds
+    print(first.static.tags, first.static.configs)
+
+    runs = await client.wait_for_dynamic_report(upload.sha256) # once the sandbox run is over
+    for run in runs.dynamic:
+        print(run.overall_heat)
+```
+`wait_for_static_report` returns as soon as static analysis is done, without waiting for the sandbox. `wait_for_dynamic_report` waits for the end, like `wait_for_report`, and returns only the sandbox runs. They take the same arguments and raise the same exceptions as `wait_for_report`. Together they cost two requests, one more than `wait_for_report`.
+
 Fetching a report:
 ```py
 from uncoverit import UncoveritClient
 async with await UncoveritClient.create(api_key) as client:
-    report = await client.fetch_report("e9e6ea632d75dfd3fa741b4d3659ac5e1423533dfa71c64720d48837cf61fd73")
+    sha256 = "e9e6ea632d75dfd3fa741b4d3659ac5e1423533dfa71c64720d48837cf61fd73"
+    report = await client.fetch_report(sha256)
     if report is None:
         print("unknown sample")
     elif not report.done:
@@ -63,6 +79,14 @@ async with await UncoveritClient.create(api_key) as client:
         print(report.static.configs) # or get it from the report
         print(report.static.duration) # static analysis duration
         print(report.dynamic) # every sandbox run
+
+    # only one part: same None and done rules, one request each
+    static = await client.fetch_static_report(sha256) # final as soon as static analysis is done
+    dynamic = await client.fetch_dynamic_report(sha256) # final once the whole analysis is over
+    if static is not None and static.done:
+        print(static.static.tags)
+    if dynamic is not None and dynamic.done:
+        print(dynamic.dynamic) # an empty list when there was no sandbox run
 ```
 
 Everything in a report came from malware: treat every string as untrusted.

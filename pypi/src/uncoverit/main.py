@@ -8,10 +8,10 @@ import pefile
 import aiofiles
 import sys
 
-from .classes import Report, UploadResult
+from .classes import Report, StaticResult, DynamicResult, UploadResult
 from .exceptions import InvalidApiKey, InvalidHash, InvalidFile, Timeout, InvalidApiResponse, AnalysisFailed
 
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, List, Optional, Tuple, Type, TypeVar
 from pefile import PEFormatError
 
 ws_endpoint = "wss://api.uncoverit.org/websocket"
@@ -24,7 +24,11 @@ JOB_STATUSES = (
     "SERVER_SHUTTING_DOWN", "FAILED", "CANCELLED",
 )
 FINISHED = ("DONE_STATIC_ONLY", "DONE_BOTH", "CANCELLED") # the report can be fetched
+# static analysis has saved its report, while the sandbox run may still be going
+STATIC_DONE = ("QUEUED_DYNAMIC", "RUNNING_DYNAMIC", "DYNAMIC_ANALYSIS_DOWN") + FINISHED
 DEAD_END = ("FAILED", "INVALID_FILE_UPLOADED", "UPLOAD_EXPIRED") # there will never be a report
+
+Answer = TypeVar("Answer", Report, StaticResult, DynamicResult)
 
 # the server pushes every status change except queue positions; asking also keeps
 # proxies from closing a socket that is quiet for the whole sandbox run
@@ -164,11 +168,12 @@ class UncoveritClient:
         except (ConnectionError, RuntimeError):
             pass # closed under us
 
-    async def _watch(self, sha256: str, on_status: Optional[Callable]) -> Tuple[str, Optional[str]]:
+    async def _watch(self, sha256: str, stop_at: Tuple[str, ...], on_status: Optional[Callable]) -> Tuple[str, Optional[str]]:
         """
-        INTERNAL DO NOT USE: Follows the analysis on the WebSocket until it ends or the socket closes.
+        INTERNAL DO NOT USE: Follows the analysis on the WebSocket until it reaches one of stop_at or a dead end,
+        or the socket closes.
 
-        Returns ("final", status) when the analysis ended, ("parked", None) when it waits for a sandbox node
+        Returns ("final", status) when it got there, ("parked", None) when it waits for a sandbox node
         and is not in memory, ("not_live", None) when the hash is unknown or finished more than 30 seconds
         ago, or ("dropped", None) when the socket closed without a status.
         """
@@ -198,7 +203,7 @@ class UncoveritClient:
                         await self._call(on_status, status, args)
                     # a final status arrives as the close reason, and also as a text frame first when
                     # the analysis had already ended on connect: returning on the first one acts on it once
-                    if status in FINISHED or status in DEAD_END:
+                    if status in stop_at or status in DEAD_END:
                         return "final", status
                     if msg.type == aiohttp.WSMsgType.CLOSE:
                         return ("parked", None) if status == "DYNAMIC_ANALYSIS_DOWN" else ("dropped", None)
@@ -338,10 +343,37 @@ class UncoveritClient:
                         return UploadResult(sha256=sha256, status="ALREADY_QUEUED")
                 raise await InvalidApiResponse.from_response(response)
 
+    async def _fetch(self, hash: str, path: str, model: Type[Answer]) -> Optional[Answer]:
+        """INTERNAL DO NOT USE: GETs /sample/{sha256}{path}: the report, or a part of it"""
+        if not self.validate_hash(hash):
+            raise InvalidHash("Invalid hash! Only SHA256 is supported")
+
+        sha256 = hash.lower()
+        async with self._session.get(f"{api_endpoint}/sample/{sha256}{path}") as response:
+            self.requests_left -= 1
+            if response.status == 404:
+                return None
+            if response.status not in (200, 202):
+                raise await InvalidApiResponse.from_response(response)
+
+            data = await response.json()
+            # a model ignores the part it doesn't have
+            result = model.model_validate({
+                "sha256": data.get("sha256", sha256),
+                "status": "DONE" if response.status == 200 else data.get("status", ""),
+                "static": data.get("static"),
+                "dynamic": data.get("dynamic") or [],
+            })
+            result.json_obj = data
+            if getattr(result, "static", None) is not None:
+                result.static.json_obj = data.get("static")
+            return result
+
     async def fetch_report(self, hash: str) -> Optional[Report]:
         """
         Fetches the report for the given sha256 hash: the static report and every sandbox run.
         While the analysis is still running, only its status is returned (report.done is False).
+        To get the static report before the sandbox run ends, use fetch_static_report.
 
         Args:
             hash (str): The sha256 hash
@@ -353,28 +385,90 @@ class UncoveritClient:
             InvalidHash: If the hash is not sha256
             InvalidApiResponse: Incase of an error HTTP status code
         """
+        return await self._fetch(hash, "", Report)
+
+    async def fetch_static_report(self, hash: str) -> Optional[StaticResult]:
+        """
+        Fetches the static report for the given sha256 hash. It is ready as soon as static analysis is done,
+        usually within seconds of the upload, while the sandbox run may still be going. Until then only
+        the status is returned (result.done is False).
+
+        Args:
+            hash (str): The sha256 hash
+
+        Returns:
+            result (StaticResult): The static report in result.static, or None when the sample is unknown
+                (or its analysis failed)
+
+        Raises:
+            InvalidHash: If the hash is not sha256
+            InvalidApiResponse: Incase of an error HTTP status code
+        """
+        return await self._fetch(hash, "/static", StaticResult)
+
+    async def fetch_dynamic_report(self, hash: str) -> Optional[DynamicResult]:
+        """
+        Fetches every sandbox run for the given sha256 hash, once the whole analysis is over.
+        Until then only the status is returned (result.done is False).
+
+        Args:
+            hash (str): The sha256 hash
+
+        Returns:
+            result (DynamicResult): The sandbox runs in result.dynamic (an empty list when there was none),
+                or None when the sample is unknown (or its analysis failed)
+
+        Raises:
+            InvalidHash: If the hash is not sha256
+            InvalidApiResponse: Incase of an error HTTP status code
+        """
+        return await self._fetch(hash, "/dynamic", DynamicResult)
+
+    async def _wait(self, hash: str, timeout: float, on_status: Optional[Callable], stop_at: Tuple[str, ...],
+                    fetch: Callable[[str], Awaitable[Optional[Answer]]]) -> Optional[Answer]:
+        """INTERNAL DO NOT USE: Waits on the WebSocket until the analysis reaches one of stop_at, then fetches once"""
         if not self.validate_hash(hash):
             raise InvalidHash("Invalid hash! Only SHA256 is supported")
 
         sha256 = hash.lower()
-        async with self._session.get(f"{api_endpoint}/sample/{sha256}") as response:
-            self.requests_left -= 1
-            if response.status == 404:
-                return None
-            if response.status not in (200, 202):
-                raise await InvalidApiResponse.from_response(response)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        retries = 0
 
-            data = await response.json()
-            report = Report.model_validate({
-                "sha256": data.get("sha256", sha256),
-                "status": "DONE" if response.status == 200 else data.get("status", ""),
-                "static": data.get("static"),
-                "dynamic": data.get("dynamic") or [],
-            })
-            report.json_obj = data
-            if report.static is not None:
-                report.static.json_obj = data.get("static")
-            return report
+        def remaining() -> float:
+            return deadline - loop.time()
+
+        def backoff() -> float:
+            nonlocal retries
+            delay = BACKOFF_SECONDS[min(retries, len(BACKOFF_SECONDS) - 1)]
+            retries += 1
+            return min(delay, max(0.0, remaining()))
+
+        while remaining() > 0:
+            try:
+                kind, status = await asyncio.wait_for(self._watch(sha256, stop_at, on_status), timeout=remaining())
+            except asyncio.TimeoutError:
+                break
+
+            if kind == "final" and status in DEAD_END:
+                raise AnalysisFailed(status)
+            if kind == "parked":
+                # no fetch here: a parked job only answers its status
+                await asyncio.sleep(min(PARKED_RETRY_SECONDS, max(0.0, remaining())))
+                continue
+            if kind == "dropped":
+                await asyncio.sleep(backoff())
+                continue
+
+            # done, or not live: the answer says which
+            result = await fetch(sha256)
+            if result is None or result.done:
+                return result
+
+            # still running, although the socket was refused
+            await asyncio.sleep(backoff())
+
+        raise Timeout("Timed out waiting for the report.")
 
     async def wait_for_report(self, hash: str, timeout: float = 1200,
                               on_status: Optional[Callable[[str, List[str]], Any]] = None) -> Optional[Report]:
@@ -397,45 +491,50 @@ class UncoveritClient:
             Timeout: If the analysis did not end in time
             InvalidApiResponse: Incase of an error HTTP status code
         """
-        if not self.validate_hash(hash):
-            raise InvalidHash("Invalid hash! Only SHA256 is supported")
+        return await self._wait(hash, timeout, on_status, FINISHED, self.fetch_report)
 
-        sha256 = hash.lower()
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        retries = 0
+    async def wait_for_static_report(self, hash: str, timeout: float = 1200,
+                                     on_status: Optional[Callable[[str, List[str]], Any]] = None) -> Optional[StaticResult]:
+        """
+        Waits for static analysis of the given sha256 hash to end, then fetches the static report once.
+        Returns as soon as it is ready, usually within seconds, without waiting for the sandbox run:
+        get the sandbox runs later with wait_for_dynamic_report.
 
-        def remaining() -> float:
-            return deadline - loop.time()
+        Args:
+            hash (str): The sha256 hash, e.g. from upload_sample
+            timeout (float): Seconds to wait before giving up, 20 minutes by default
+            on_status (Callable): Optional, sync or async. Called with every status the analysis reports
 
-        def backoff() -> float:
-            nonlocal retries
-            delay = BACKOFF_SECONDS[min(retries, len(BACKOFF_SECONDS) - 1)]
-            retries += 1
-            return min(delay, max(0.0, remaining()))
+        Returns:
+            result (StaticResult): The static report in result.static, or None when the sample is unknown
 
-        while remaining() > 0:
-            try:
-                kind, status = await asyncio.wait_for(self._watch(sha256, on_status), timeout=remaining())
-            except asyncio.TimeoutError:
-                break
+        Raises:
+            InvalidHash: If the hash is not sha256
+            AnalysisFailed: If the analysis ended without a report (FAILED, INVALID_FILE_UPLOADED, UPLOAD_EXPIRED)
+            Timeout: If static analysis did not end in time
+            InvalidApiResponse: Incase of an error HTTP status code
+        """
+        return await self._wait(hash, timeout, on_status, STATIC_DONE, self.fetch_static_report)
 
-            if kind == "final" and status in DEAD_END:
-                raise AnalysisFailed(status)
-            if kind == "parked":
-                # no fetch here: a parked job only answers its status
-                await asyncio.sleep(min(PARKED_RETRY_SECONDS, max(0.0, remaining())))
-                continue
-            if kind == "dropped":
-                await asyncio.sleep(backoff())
-                continue
+    async def wait_for_dynamic_report(self, hash: str, timeout: float = 1200,
+                                      on_status: Optional[Callable[[str, List[str]], Any]] = None) -> Optional[DynamicResult]:
+        """
+        Waits for the analysis of the given sha256 hash to end, then fetches its sandbox runs once.
+        Like wait_for_report, but without the static report: use it after wait_for_static_report.
 
-            # finished, or not live: the report says which
-            report = await self.fetch_report(sha256)
-            if report is None or report.done:
-                return report
+        Args:
+            hash (str): The sha256 hash, e.g. from upload_sample
+            timeout (float): Seconds to wait before giving up, 20 minutes by default
+            on_status (Callable): Optional, sync or async. Called with every status the analysis reports
 
-            # still running, although the socket was refused
-            await asyncio.sleep(backoff())
+        Returns:
+            result (DynamicResult): The sandbox runs in result.dynamic (an empty list when there was none),
+                or None when the sample is unknown
 
-        raise Timeout("Timed out waiting for the report.")
+        Raises:
+            InvalidHash: If the hash is not sha256
+            AnalysisFailed: If the analysis ended without a report (FAILED, INVALID_FILE_UPLOADED, UPLOAD_EXPIRED)
+            Timeout: If the analysis did not end in time
+            InvalidApiResponse: Incase of an error HTTP status code
+        """
+        return await self._wait(hash, timeout, on_status, FINISHED, self.fetch_dynamic_report)

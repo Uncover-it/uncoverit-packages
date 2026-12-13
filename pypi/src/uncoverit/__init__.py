@@ -1,2 +1,2 @@
 from .main import UncoveritClient
-from .classes import Tag, Sample, DynamicReport, Report, UploadResult
+from .classes import Tag, Sample, DynamicReport, Report, StaticResult, DynamicResult, UploadResult
