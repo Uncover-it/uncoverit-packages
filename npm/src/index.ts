@@ -381,6 +381,7 @@ export async function fetchBalance(
 
 /**
  * Check if a file was already uploaded to Uncover it (analyzed or still being analyzed).
+ * Free, and works with a key that has no requests left.
  *
  * **IMPORTANT**: {@link upload} does not need this: it tells you itself when a file was already uploaded.
  *
@@ -415,8 +416,22 @@ export async function exists(
     );
   }
 
-  // the static report is the smallest answer, and is null in the same cases as the full one
-  return (await staticReport(apiKey, hash)) !== null;
+  const response = await fetch(`${API_URL}/sample/${hash}/exists`, {
+    headers: {
+      authorization: apiKey,
+    },
+  });
+
+  if (!response.ok) {
+    throw await apiError(response, "Failed to check the file.");
+  }
+
+  const body = await readJson(response);
+  if (typeof body?.exists !== "boolean") {
+    throw unexpectedAnswer(response, "exists");
+  }
+
+  return body.exists;
 }
 
 /**

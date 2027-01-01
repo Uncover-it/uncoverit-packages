@@ -80,7 +80,7 @@ await dynamicReport(apiKey, sha256); // only the sandbox runs: { sha256, status:
 ```
 Each returns `null` when the hash is unknown. Until there is something final to return, only the status comes back, e.g. `{ "sha256": "…", "status": "RUNNING_DYNAMIC" }`: ask again later, or use the matching `waitFor…` function. `staticReport` is final as soon as static analysis is done, even while the sandbox run is still going. `report` and `dynamicReport` are only final once the whole analysis is over.
 
-> Each `report`, `staticReport` and `dynamicReport` call is a billed request. Finished reports don't change, so you can opt into an in-process cache to serve repeat calls for the same hash without billing again (only finished reports are cached):
+> Each `report`, `staticReport` and `dynamicReport` call is a billed request, except when it returns `null`. Finished reports don't change, so you can opt into an in-process cache to serve repeat calls for the same hash without billing again (only finished reports are cached):
 > ```js
 > await report(apiKey, sha256, { cache: true });
 > ```
@@ -142,6 +142,8 @@ Checking if a file exists (`upload` doesn't need this):
 ```js
 await exists(apiKey, file); // file can be a File, Blob or a SHA-256 hash string
 ```
+It's free, and works with a key that has no requests left. `true` means the file was analyzed, is being analyzed, or is being uploaded on the website right now. `false` means it was never uploaded, or its static analysis failed.
+
 Example Response:
 ```
 true

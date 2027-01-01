@@ -144,6 +144,14 @@ class UncoveritClient:
             return None
 
     @staticmethod
+    def _is_charged(status: int) -> bool:
+        """
+        INTERNAL DO NOT USE: Whether an upload or report request costs one. A refused key or an empty balance,
+        a hash without a report and an error on the server's side don't
+        """
+        return status < 500 and status not in (401, 403, 404, 429)
+
+    @staticmethod
     async def _call(callback: Optional[Callable], *args) -> None:
         """INTERNAL DO NOT USE: Calls a sync or async callback"""
         if callback is None:
@@ -308,6 +316,34 @@ class UncoveritClient:
 
         return False
 
+    async def exists(self, hash: str) -> bool:
+        """
+        Checks if a file was already uploaded, for free. upload_sample does not need this: it tells you itself
+        when a file was already uploaded.
+
+        Args:
+            hash (str): The sha256 hash, e.g. from sha256_checksum
+
+        Returns:
+            exists (bool): True if the sample was analyzed or is being analyzed, False when it is unknown
+                (or its analysis failed)
+
+        Raises:
+            InvalidHash: If the hash is not sha256
+            InvalidApiResponse: Incase of an error HTTP status code
+        """
+        if not self.validate_hash(hash):
+            raise InvalidHash("Invalid hash! Only SHA256 is supported")
+
+        async with self._session.get(f"{api_endpoint}/sample/{hash.lower()}/exists") as response:
+            if response.status != 200:
+                raise await InvalidApiResponse.from_response(response)
+
+            data = await self._read_json(response)
+            if not isinstance(data, dict) or not isinstance(data.get("exists"), bool):
+                raise InvalidApiResponse(response.status, {"raw_body": await response.text()})
+            return data["exists"]
+
     async def upload_sample(self, filepath: str) -> UploadResult:
         """
         Uploads the given file for analysis. Follow the analysis with wait_for_report.
@@ -336,7 +372,8 @@ class UncoveritClient:
             data.add_field('file', f, filename=os.path.basename(filepath))
 
             async with self._session.post(f"{api_endpoint}/upload", data=data) as response:
-                self.requests_left -= 1
+                if self._is_charged(response.status):
+                    self.requests_left -= 1
                 body = await self._read_json(response)
                 sha256 = body.get("sha256") if isinstance(body, dict) else None
                 if sha256:
@@ -355,7 +392,8 @@ class UncoveritClient:
 
         sha256 = hash.lower()
         async with self._session.get(f"{api_endpoint}/sample/{sha256}{path}") as response:
-            self.requests_left -= 1
+            if self._is_charged(response.status):
+                self.requests_left -= 1
             if response.status == 404:
                 return None
             if response.status not in (200, 202):

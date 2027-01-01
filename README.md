@@ -58,7 +58,7 @@ await report(apiKey, sha256, { cache: true | false }); // cache defaults to fals
 ```
 Returns `null` when the hash is unknown. While the analysis is still running only its status comes back, e.g. `{ "sha256": "…", "status": "RUNNING_DYNAMIC" }`: ask again later, or use `waitForReport`.
 
-> Each `report` call is a billed request. Finished reports don't change, so you can opt into an in-process cache to serve repeat calls for the same hash without billing again (only finished reports are cached):
+> Each `report` call is a billed request, except when it returns `null`. Finished reports don't change, so you can opt into an in-process cache to serve repeat calls for the same hash without billing again (only finished reports are cached):
 > ```js
 > await report(apiKey, sha256, { cache: true });
 > ```
@@ -120,6 +120,8 @@ Example Response (shortened):
 ```js
 await exists(apiKey, file); // file can be a File, Blob or a SHA-256 hash string
 ```
+It's free, and works with a key that has no requests left. `true` means the file was analyzed, is being analyzed, or is being uploaded on the website right now. `false` means it was never uploaded, or its static analysis failed.
+
 Example Response:
 ```
 true
@@ -192,5 +194,14 @@ async with await UncoveritClient.create(api_key) as client:
         print(report.static.duration) # static analysis duration
         print(report.dynamic) # every sandbox run
 ```
+
+### Checking if a file exists (`upload_sample` doesn't need this)
+```py
+from uncoverit import UncoveritClient
+async with await UncoveritClient.create(api_key) as client:
+    sha256 = await client.sha256_checksum("malware.exe")
+    print(await client.exists(sha256)) # True or False
+```
+It's free. `True` means the file was analyzed, is being analyzed, or is being uploaded on the website right now. `False` means it was never uploaded, or its static analysis failed.
 
 Everything in a report came from malware: treat every string as untrusted.

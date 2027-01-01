@@ -80,7 +80,7 @@ async with await UncoveritClient.create(api_key) as client:
         print(report.static.duration) # static analysis duration
         print(report.dynamic) # every sandbox run
 
-    # only one part: same None and done rules, one request each
+    # only one part: same None and done rules, one request each (none when the answer is None)
     static = await client.fetch_static_report(sha256) # final as soon as static analysis is done
     dynamic = await client.fetch_dynamic_report(sha256) # final once the whole analysis is over
     if static is not None and static.done:
@@ -88,5 +88,14 @@ async with await UncoveritClient.create(api_key) as client:
     if dynamic is not None and dynamic.done:
         print(dynamic.dynamic) # an empty list when there was no sandbox run
 ```
+
+Checking if a file exists (`upload_sample` doesn't need this):
+```py
+from uncoverit import UncoveritClient
+async with await UncoveritClient.create(api_key) as client:
+    sha256 = await client.sha256_checksum("malware.exe")
+    print(await client.exists(sha256)) # True or False
+```
+It's free. `True` means the file was analyzed, is being analyzed, or is being uploaded on the website right now. `False` means it was never uploaded, or its static analysis failed.
 
 Everything in a report came from malware: treat every string as untrusted.
